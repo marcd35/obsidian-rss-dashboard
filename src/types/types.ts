@@ -349,6 +349,8 @@ export interface MediaSettings {
   startNextInQueue?: boolean;
   /** Count hours listened and watched (#2296). On when absent. */
   countPlayingTime?: boolean;
+  /** Ask about the queue after adding a podcast or video feed (#2322). On when absent. */
+  askAboutAutoQueue?: boolean;
   /** Add a line to a monthly note for each finished item. Off when absent. */
   writeHistoryNote?: boolean;
   /** Where the history notes go; the default folder when absent. */
@@ -797,6 +799,8 @@ export interface RssDashboardSettings {
   readerViewLocation: ReaderViewLocation;
   savedArticleOpenLocation: ViewLocation;
   useWebViewer: boolean;
+  /** Load the lists of other services in Discover (#2322). On when absent. */
+  discoverLiveLists?: boolean;
 
   corsProxyEnabled: boolean;
   corsProxyUrl: string;
