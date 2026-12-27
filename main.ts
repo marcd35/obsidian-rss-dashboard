@@ -1389,6 +1389,7 @@ export default class RssDashboardPlugin extends Plugin {
   private createUriActionHandler(pluginId: string): UriActionHandler {
     return new UriActionHandler({
       pluginId,
+      openDashboard: () => this.activateView(),
       openAddFeed: (request) => this.openAddFeedFromUri(request),
       getDefaultRssFolder: () => this.settings.media.defaultRssFolder,
       openPodcastTimestamp: (timestamp) =>
@@ -1475,6 +1476,7 @@ export default class RssDashboardPlugin extends Plugin {
     this.addCommand({
       id: "open-dashboard",
       name: "Open dashboard",
+      icon: "compass",
       callback: () => {
         void this.activateView();
       },
@@ -1491,6 +1493,8 @@ export default class RssDashboardPlugin extends Plugin {
     this.addCommand({
       id: "open-discover",
       name: "Open RSS Discover",
+      // Not Discover's own compass, which is the dashboard's icon in the ribbon.
+      icon: "telescope",
       callback: () => {
         void this.activateDiscoverView();
       },
@@ -1499,6 +1503,7 @@ export default class RssDashboardPlugin extends Plugin {
     this.addCommand({
       id: "refresh-feeds",
       name: "Refresh feeds",
+      icon: "refresh-cw",
       callback: () => {
         this.cancelPendingStartupRefresh();
         void this.refreshFeeds();
@@ -1556,6 +1561,7 @@ export default class RssDashboardPlugin extends Plugin {
     this.addCommand({
       id: "toggle-sidebar",
       name: "Toggle sidebar",
+      icon: "sidebar",
       checkCallback: (checking: boolean) => {
         const leaves = this.app.workspace.getLeavesOfType(
           RSS_DASHBOARD_VIEW_TYPE,
