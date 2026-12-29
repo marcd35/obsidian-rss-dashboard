@@ -139,6 +139,7 @@ import { computeHighlightMatchCounts } from "../utils/highlight-match-counts";
 import { removeFolderByPath } from "../utils/folder-tree";
 import { createIconButton, getIconButtonAction } from "../utils/icon-button";
 import { createReaderFormatPortal } from "../utils/reader-format-portal";
+import { readerMaxWidth } from "../utils/reader-text-width";
 import { createLiveRegion, type LiveRegion } from "../utils/live-region";
 import { markMainLandmark, markNamedLandmark } from "../utils/landmarks";
 import { SIDEBAR_ROW_SELECTOR } from "../utils/sidebar-row-interactions";
@@ -146,13 +147,24 @@ import { clearViewReady, markViewReady } from "../utils/view-ready";
 import { REFRESH_ANNOUNCEMENT_EVENT } from "../services/refresh-announcements";
 import { coverImageFailureNotice } from "../services/cover-image-notice";
 import { resolveStoredItemFeedCover } from "../services/feed-parser/feed-item-builder";
-import { attachRovingToolbar } from "../utils/roving-toolbar";
+import {
+  renderReaderToolbar,
+  syncReaderReadButton,
+  syncReaderStarButton,
+} from "../components/reader-toolbar";
+import type { ArticleNavigation } from "../components/reader-article-navigation";
+import { ReaderFind } from "../components/reader-find-bar";
+import { isSameItem, ReadingOrder } from "../utils/reading-order";
+import {
+  showReaderMenu,
+  type ReaderCoverAction,
+} from "../components/reader-menu";
+import { resolveCoverImageOffer } from "../components/article-list/utils/cover-image-action";
 import { toggleFeedInMultiSelection } from "../utils/feed-multi-select";
 import {
   applyAutomaticArticleTags,
   getManualTagUpdates,
 } from "../utils/tag-utils";
-import { resolveItemExternalUrl } from "../utils/item-url-utils";
 import {
   buildArticleEmptyStateContext,
   type FilterContext,
@@ -361,6 +373,15 @@ export class RssDashboardView extends ItemView {
     listener: () => void;
   } | null = null;
   private inlineArticle: FeedItem | null = null;
+  private readonly readingOrder = new ReadingOrder(() => this.settings.feeds);
+  private readonly find = new ReaderFind(() => {
+    const content = this.containerEl.querySelector<HTMLElement>(
+      ".inline-reader-content",
+    );
+    return this.inlineArticle && content
+      ? { content, item: this.inlineArticle }
+      : null;
+  });
   private inlineTagsDropdownCleanup: (() => void) | null = null;
   private inlineTagsDropdownPortal: HTMLElement | null = null;
   private inlineTagsDropdownAnchor: HTMLElement | null = null;
@@ -436,6 +457,7 @@ export class RssDashboardView extends ItemView {
 
     this.scope = new Scope(this.app?.scope || undefined);
     this.setupScope();
+    this.find.registerHotkey(this.scope);
   }
 
   getViewType(): string {
@@ -1287,6 +1309,7 @@ export class RssDashboardView extends ItemView {
         this.inlineArticle = item;
         void this.render();
       },
+      getNavigation: (item) => this.getArticleNavigation(item),
     });
   }
 
@@ -1633,6 +1656,7 @@ export class RssDashboardView extends ItemView {
     this.articleRenderer?.cancelPendingDisplay();
     this.isRenderInProgress = true;
     this.renderGeneration += 1;
+    const findHadFocus = this.find.hasFocus;
 
     try {
       this.syncInlineSwipeOriginTracking();
@@ -1732,6 +1756,7 @@ export class RssDashboardView extends ItemView {
         articlesIgnoringAge,
       );
     } finally {
+      this.find.redrawn(findHadFocus);
       this.isRenderInProgress = false;
 
       if (this.hasPendingRender) {
@@ -1959,11 +1984,7 @@ export class RssDashboardView extends ItemView {
           });
         }
       },
-      addQueueItems: (menu, article) => {
-        const queue = this.plugin.playbackQueue;
-        if (!queue?.canEdit() || !queuedMediaKind(article)) return;
-        addQueueMenuItems(menu, queue, article, () => this.openQueue());
-      },
+      addQueueItems: (menu, article) => this.addQueueItems(menu, article),
       onArticleUpdate: (article, updates, shouldRerender) => {
         void this.handleArticleUpdate(article, updates, shouldRerender);
       },
@@ -4063,6 +4084,7 @@ export class RssDashboardView extends ItemView {
     const layout = contentContainer?.parentElement;
 
     this.inlineArticle = null;
+    this.find.close();
     void this.render();
 
     if (!overlay || !layout) return;
@@ -4246,8 +4268,11 @@ export class RssDashboardView extends ItemView {
   // --- Article open/save actions ---
   private async selectArticle(
     article: FeedItem,
-    options?: { open?: boolean },
+    options?: { open?: boolean; keepOrder?: boolean },
   ): Promise<void> {
+    if (options?.open && !options.keepOrder) {
+      this.readingOrder.capture(this.getFilteredArticles());
+    }
     this.selectedArticle = article;
     this.articleList?.setSelectedArticle(article);
 
@@ -4258,6 +4283,29 @@ export class RssDashboardView extends ItemView {
 
   private async handleArticleClick(article: FeedItem): Promise<void> {
     await this.selectArticle(article, { open: true });
+  }
+
+  /** The articles before and after `item` in the list it was opened from. */
+  public getArticleNavigation(item: FeedItem): ArticleNavigation {
+    return {
+      previous: this.readingOrder.neighbor(item, -1),
+      next: this.readingOrder.neighbor(item, 1),
+      showImages: this.settings.display.showCoverImage,
+      open: (article) => void this.openNeighbor(article),
+    };
+  }
+
+  /** Opens an article from the Reader, and keeps the list on its page. */
+  private async openNeighbor(article: FeedItem): Promise<void> {
+    // The list holds copies of the stored articles.
+    const index = this.getFilteredArticles().findIndex((listed) =>
+      isSameItem(listed, article),
+    );
+    const page = Math.floor(index / this.getCurrentPageSize()) + 1;
+    if (index !== -1 && page !== this.getCurrentPage()) {
+      this.handlePageChange(page);
+    }
+    await this.selectArticle(article, { open: true, keepOrder: true });
   }
 
   private async openSelectedArticle(article: FeedItem): Promise<void> {
@@ -4806,9 +4854,7 @@ export class RssDashboardView extends ItemView {
         ".inline-reader-header .rss-reader-read-toggle",
       );
       if (readButton) {
-        setIcon(readButton, inline.read ? "check-circle" : "circle");
-        readButton.classList.toggle("read", inline.read);
-        readButton.classList.toggle("unread", !inline.read);
+        syncReaderReadButton(readButton, inline.read);
         setTooltip(readButton, inline.read ? "Mark as unread" : "Mark as read");
       }
     }
@@ -4817,12 +4863,7 @@ export class RssDashboardView extends ItemView {
       const starButton = this.containerEl.querySelector<HTMLElement>(
         ".inline-reader-header .rss-reader-star-toggle",
       );
-      if (starButton) {
-        setIcon(starButton, inline.starred ? "star" : "star-off");
-        starButton.classList.toggle("starred", inline.starred);
-        starButton.classList.toggle("unstarred", !inline.starred);
-        starButton.setAttribute("aria-pressed", String(inline.starred));
-      }
+      if (starButton) syncReaderStarButton(starButton, inline.starred);
     }
 
     if (updates.tags !== undefined) {
@@ -5514,6 +5555,7 @@ export class RssDashboardView extends ItemView {
     this.clearArticleSelection();
     this.closeInlineTagsDropdown();
     this.closeInlineReaderFormatPortal(true);
+    this.find.close();
     this.articleRenderer?.cancelPendingDisplay();
     clearViewReady(this.containerEl);
     this.finishInlineReturnAnimation();
@@ -6280,19 +6322,18 @@ export class RssDashboardView extends ItemView {
       default:
         fontFamily = "inherit";
     }
-    const paragraphWidth = format.paragraphWidth || 100;
 
     setCssProps(content, {
       "--rss-reader-body-font-size": `${format.fontScalePct / 100}em`,
       "--rss-reader-font-scale": String(format.fontScalePct / 100),
       "--rss-reader-line-height": String(format.lineHeightPct / 100),
-      "--rss-reader-max-width":
-        paragraphWidth === 100 ? "calc(100% - 4px)" : `${paragraphWidth}%`,
+      "--rss-reader-max-width": readerMaxWidth(format.paragraphWidth),
       "--rss-reader-font-family": fontFamily,
     });
     content.dataset.rssReaderAlign = format.textAlign;
     content.dataset.rssReaderFont = format.fontFamily;
     content.dataset.rssReaderParagraph = format.paragraphSpacing;
+    content.dataset.rssReaderColors = format.colors;
   }
 
   private toggleInlineTagsDropdown(anchor: HTMLElement): void {
@@ -6429,134 +6470,93 @@ export class RssDashboardView extends ItemView {
     }
   }
 
-  /**
-   * The inline Reader's action toolbar, extracted from the article render so
-   * the render function stays within the repository's function-length limit.
-   */
   private renderInlineReaderActions(header: HTMLElement): void {
     if (!this.inlineArticle) return;
-    const actions = header.createDiv({
-      cls: "rss-reader-actions",
-      attr: { role: "toolbar", "aria-label": "Reader actions" },
-    });
-    const region = "inline-reader-toolbar";
-
-    const saveButton = createIconButton({
-      parent: actions,
-      cls: `rss-reader-action-button${this.inlineArticle.saved ? " saved" : ""}`,
-      label: this.inlineArticle.saved
-        ? SAVED_ARTICLE_TOOLTIP
-        : this.getInlineReaderSaveTooltip(this.inlineArticle),
-      icon: "save",
-      action: "save",
-      region,
-      onClick: (event) => {
-        const article = this.inlineArticle;
-        if (!article) return;
-        if (article.saved) {
-          void this.handleOpenSavedArticle(article);
-          return;
-        }
-        showSaveOptionsMenu(event, saveButton, {
-          onDefaultSave: () => void this.handleArticleSave(article),
-          onCustomSave: (intent) =>
-            this.handleArticleCustomSave(article, undefined, intent),
-          extraItems: (menu) => {
-            const podcastDownloads = this.plugin.podcastDownloadService;
-            if (article.mediaType !== "podcast" || !podcastDownloads) return;
-            addPodcastAudioMenuItem(menu, podcastDownloads, article);
-          },
-        });
-      },
-    });
-
-    createIconButton({
-      parent: actions,
-      cls: `rss-reader-action-button rss-reader-read-toggle${this.inlineArticle.read ? " read" : ""}`,
-      label: "Mark as read/unread",
-      icon: this.inlineArticle.read ? "check-circle" : "circle",
-      action: "read",
-      region,
-      onClick: () => {
-        if (this.inlineArticle) {
-          void this.handleArticleUpdate(
-            this.inlineArticle,
-            { read: !this.inlineArticle.read },
-            false,
-          );
-        }
-      },
-    });
-
-    createIconButton({
-      parent: actions,
-      cls: `rss-reader-action-button rss-reader-star-toggle${this.inlineArticle.starred ? " starred" : ""}`,
-      label: "Star/unstar article",
-      icon: this.inlineArticle.starred ? "star" : "star-off",
-      action: "star",
-      region,
-      pressed: this.inlineArticle.starred,
-      onClick: () => {
-        if (this.inlineArticle) {
-          void this.handleArticleUpdate(
-            this.inlineArticle,
-            { starred: !this.inlineArticle.starred },
-            false,
-          );
-        }
-      },
-    });
-
-    const tagsButton = createIconButton({
-      parent: actions,
-      cls: "rss-reader-action-button",
-      label: "Manage tags",
-      icon: "tag",
-      action: "tags",
-      region,
-      hasPopup: true,
-      expanded: false,
-      onClick: (event) => {
-        event.stopPropagation();
-        this.toggleInlineTagsDropdown(tagsButton);
-      },
-    });
-
-    const readerFormatButton = createIconButton({
-      parent: actions,
-      cls: "rss-reader-action-button rss-reader-format-button",
-      label: "Reader settings",
-      icon: "type",
-      action: "format",
-      region,
-      hasPopup: true,
-      expanded: false,
-      onClick: (event) => {
-        event.stopPropagation();
-        this.toggleInlineReaderFormatDropdown(readerFormatButton);
-      },
-    });
-
-    createIconButton({
-      parent: actions,
-      cls: "rss-reader-action-button",
-      label: "Open in browser",
-      icon: "external-link",
-      action: "open",
-      region,
-      onClick: () => {
-        if (this.inlineArticle) {
-          const url = resolveItemExternalUrl(this.inlineArticle);
-          if (url) {
-            activeWindow.open(url, "_blank");
-          }
-        }
-      },
-    });
-
+    const withArticle = (run: (article: FeedItem) => void) => () => {
+      if (this.inlineArticle) run(this.inlineArticle);
+    };
     // The whole inline Reader is rebuilt on every state change, so the
     // toolbar is discarded with it; nothing outlives the render to clean up.
-    attachRovingToolbar(actions);
+    renderReaderToolbar(header, {
+      region: "inline-reader-toolbar",
+      item: this.inlineArticle,
+      saveLabel: this.inlineArticle.saved
+        ? SAVED_ARTICLE_TOOLTIP
+        : this.getInlineReaderSaveTooltip(this.inlineArticle),
+      onSave: (event, button) => this.handleInlineReaderSave(event, button),
+      onToggleRead: withArticle((article) => {
+        void this.handleArticleUpdate(article, { read: !article.read }, false);
+      }),
+      onToggleStar: withArticle((article) => {
+        void this.handleArticleUpdate(
+          article,
+          { starred: !article.starred },
+          false,
+        );
+      }),
+      onTags: (button) => this.toggleInlineTagsDropdown(button),
+      onFormat: (button) => this.toggleInlineReaderFormatDropdown(button),
+      onMenu: (button) =>
+        withArticle((article) =>
+          showReaderMenu(button, article, {
+            settings: this.settings,
+            addQueueItems: (menu, item) => this.addQueueItems(menu, item),
+            coverAction: this.getReaderCoverAction(article),
+            onFind: () => this.find.open(),
+          }),
+        )(),
+    });
+  }
+
+  private handleInlineReaderSave(event: MouseEvent, button: HTMLElement): void {
+    const article = this.inlineArticle;
+    if (!article) return;
+    if (article.saved) {
+      void this.handleOpenSavedArticle(article);
+      return;
+    }
+    showSaveOptionsMenu(event, button, {
+      onDefaultSave: () => void this.handleArticleSave(article),
+      onCustomSave: (intent) =>
+        this.handleArticleCustomSave(article, undefined, intent),
+      extraItems: (menu) => {
+        const podcastDownloads = this.plugin.podcastDownloadService;
+        if (article.mediaType !== "podcast" || !podcastDownloads) return;
+        addPodcastAudioMenuItem(menu, podcastDownloads, article);
+      },
+    });
+  }
+
+  /** Adds the queue's actions for an item the queue can hold. */
+  private addQueueItems(menu: Menu, article: FeedItem): void {
+    const queue = this.plugin.playbackQueue;
+    if (!queue?.canEdit() || !queuedMediaKind(article)) return;
+    addQueueMenuItems(menu, queue, article, () => this.openQueue());
+  }
+
+  /**
+   * The cover action a Reader's menu offers for an article, or null. The rules
+   * are those of the article's own menu, so List view offers none: it shows no
+   * cover for the action to change.
+   */
+  public getReaderCoverAction(article: FeedItem): ReaderCoverAction | null {
+    if (this.settings.viewStyle === "list") return null;
+    const action = resolveCoverImageOffer(article, {
+      hasFetcher: true,
+      hasRestorer: true,
+      showCoverImage: this.settings.display.showCoverImage,
+    });
+    if (!action) return null;
+    return {
+      action,
+      run: async () => {
+        const changed =
+          action.role === "restore"
+            ? await this.handleRestoreCoverImage(article)
+            : await this.handleFetchCoverImage(article);
+        if (changed) this.articleList?.replaceArticleInPlace(article);
+      },
+    };
   }
 
   private renderInlineArticle(container: HTMLElement): void {

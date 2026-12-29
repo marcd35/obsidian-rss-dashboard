@@ -8,6 +8,8 @@
 @import "./reader.css";
 @import "./inline-reader-return.css";
 @import "./reader-lightbox.css";
+@import "./reader-find-bar.css";
+@import "./reader-colors.css";
 @import "./video.css";
 @import "./controls.css";
 @import "./controls-dropdown.css";

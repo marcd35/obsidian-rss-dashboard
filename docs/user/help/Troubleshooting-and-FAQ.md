@@ -95,12 +95,14 @@ An `obsidian://rss-dashboard` link shows a notice when something is wrong with i
 
 Many feeds supply only the first lines. In the Reader, wait a moment and select **Show fetched content** to see the text from the article's own page. To always open that version, turn on **Settings → RSS Dashboard → Display → Show fetched content first**.
 
-If the site needs a subscription or a login, the plugin cannot get the full text. Select **Open in browser** instead.
+If the site needs a subscription or a login, the plugin cannot get the full text. Select **More actions → Open in browser** in the Reader toolbar instead.
 
 ### The fetched content does not load
 
+A card at the end of the article says **This is only the feed's text** and gives the reason:
+
 - **The site refused the request.** Some sites block everything that is not a browser. Select **Open in browser**.
-- **The page timed out.** Select **Try again**. For slow sites, raise **Settings → RSS Dashboard → Article saving → Fetch timeout**. The default is 10 seconds.
+- **The page took too long to load.** Select **Try again**. For slow sites, raise **Settings → RSS Dashboard → Article saving → Fetch timeout**. The default is 10 seconds.
 - **The linked file isn't an article.** The link leads to a file, such as a PDF. Select **Open in browser**. The plugin does not try this link again.
 
 After any other failure, the plugin does not fetch that article again by itself for 24 hours. You can select **Try again** at any time.
@@ -109,7 +111,7 @@ After any other failure, the plugin does not fetch that article again by itself 
 
 An article can show a video in **RSS content** and lose it when you select **Show fetched content**. The feed supplied the video. The article's own page often builds its player with a script after the page loads, so the copy that the plugin fetches has no video in it. The plugin never guesses, because the wrong video is worse than none.
 
-Select **Show RSS content** to get the video back, or **Open in browser** to watch it on the site.
+Select **Show RSS content** to get the video back, or **More actions → Open in browser** to watch it on the site.
 
 ### Opening an article does not mark it as read
 

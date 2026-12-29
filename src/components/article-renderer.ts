@@ -7,21 +7,17 @@ import {
   resolveFetchedFirst,
   runFeedFirstDisplay,
 } from "./reader-feed-first";
+import { renderReaderArticle } from "./reader-article";
+import {
+  clearArticleNavigation,
+  renderArticleNavigation,
+  type ArticleNavigation,
+} from "./reader-article-navigation";
+import { fetchStarredImport } from "./reader-starred-import";
 import { App, type Component, TFile } from "obsidian";
-import {
-  refreshReaderHeaderTags,
-  renderReaderTagChips,
-} from "../utils/reader-tag-chips";
-import { sanitizeAndAppendHtml } from "../utils/safe-html";
-import { enhanceYouTubeEmbeds } from "../utils/youtube-inline-embed";
+import { refreshReaderHeaderTags } from "../utils/reader-tag-chips";
 import { resolveVideoSource } from "../utils/video-source";
-import { scheduleProcessMathElements } from "../utils/math-rendering";
 import { FeedItem, RssDashboardSettings, Tag } from "../types/types";
-import { HighlightService } from "../services/highlight-service";
-import {
-  getPubDateMs,
-  resolveDisplayDate,
-} from "../services/feed-parser/feed-retention";
 import { MediaService } from "../services/media-service";
 import { type FullArticleFetchResult } from "../utils/fetch-helpers";
 import {
@@ -30,8 +26,6 @@ import {
   persistFetchedMetadata,
   persistFetchedPageImage,
   renderRestrictedBanner,
-  renderVideoSourceBanner,
-  shouldRenderVideoSourceBanner,
 } from "../utils/reader-article-fetch";
 import {
   clearSourceFooter,
@@ -46,23 +40,12 @@ import {
   renderFetchFailureBanner,
 } from "../utils/full-article-fetch-failure";
 import { isLikelyVideoItem } from "../utils/video-detection";
-import { recoverFailedSubstackImageElement } from "../utils/substack-image-url";
-import { isDuplicateIntro } from "../utils/duplicate-intro-detection";
-import {
-  descriptionToStripFromBody,
-  hasMeaningfulFeedDescription,
-  resolveFeedHeroUrl,
-  resolveFetchedHeroUrl,
-  resolveReaderMediaRoute,
-  selectCalloutDescription,
-} from "../utils/reader-article-render";
+import { resolveReaderMediaRoute } from "../utils/reader-article-render";
 import {
   extractDisplayTitleFromHtml,
   hasMeaningfulArticleContent,
 } from "../utils/reader-html-cleanup";
-import { prepareArticleHtml } from "../utils/reader-article-html-prepare";
 import { getOpenableHttpHref } from "../utils/url-utils";
-import { applyReaderImageLoading } from "../utils/reader-image-loading";
 import { PodcastPlayer } from "../views/podcast-player";
 import { VideoPlayer } from "../views/video-player";
 import type { PodcastDownloadService } from "../services/podcast-download-service";
@@ -102,6 +85,8 @@ export interface ArticleRendererOptions {
   showPlayer?: () => void;
   /** Shows an item in place of the open one, with its own header. */
   onOpenItem?: (item: FeedItem) => void;
+  /** The articles before and after an item in the dashboard's list. */
+  getNavigation?: (item: FeedItem) => ArticleNavigation;
 }
 
 export class ArticleRenderer {
@@ -123,6 +108,7 @@ export class ArticleRenderer {
     flush?: boolean,
   ) => void;
   private onPersistSettings?: () => Promise<void>;
+  private readonly getNavigation?: (item: FeedItem) => ArticleNavigation;
   private podcastDownloadService?: PodcastDownloadService;
   private readonly onPodcastPlaySpeedChange = (speed: number): void => {
     // Remember the speed the user picked in the inline player so later players
@@ -157,6 +143,7 @@ export class ArticleRenderer {
     this.onOpenSavedArticle = options.onOpenSavedArticle;
     this.onPlaybackProgress = options.onPlaybackProgress;
     this.onPersistSettings = options.onPersistSettings;
+    this.getNavigation = options.getNavigation;
     this.podcastDownloadService = options.podcastDownloadService;
     if (options.playbackQueue) {
       this.queuePlayback = new QueuePlayback(options.playbackQueue, {
@@ -331,7 +318,7 @@ export class ArticleRenderer {
         this.videoPlayer.setRelatedVideos(this.relatedItems);
       }
       if (!this.settings.media.youtubeFocusMode) {
-        renderSourceFooter(container, item);
+        this.renderFooter(container, item);
       }
     } else {
       const errorContainer = videoContainer.createDiv({
@@ -377,7 +364,7 @@ export class ArticleRenderer {
       this.currentItem = selectedEpisode;
       this.currentDisplayTitle = undefined;
       this.currentReaderTitle = undefined;
-      renderSourceFooter(container, selectedEpisode);
+      this.renderFooter(container, selectedEpisode);
       // We might need to bubble this up if the dashboard selection needs to sync
       this.onArticleUpdate(selectedEpisode, { read: true }, false);
     };
@@ -404,7 +391,7 @@ export class ArticleRenderer {
       this.podcastPlayer.loadEpisode(item, fullFeedEpisodes, {
         autoplay: this.queuePlayback?.takeStartRequest(item) ?? false,
       });
-      renderSourceFooter(container, item);
+      this.renderFooter(container, item);
     } else {
       await this.displayArticle(container, item);
     }
@@ -425,121 +412,33 @@ export class ArticleRenderer {
     fullContent?: string,
     version: ReaderContentVersion = "rss",
   ): void {
-    const headerContainer = container.createDiv({
-      cls: "rss-reader-article-header",
-    });
-
-    const displayTitle =
-      this.currentReaderTitle || this.currentDisplayTitle || item.title;
-    const articleTitleEl = headerContainer.createEl("h1", {
-      cls: "rss-reader-item-title",
-    });
-
-    // Note: font family resolving and highlighting logic here...
-    articleTitleEl.setText(displayTitle);
-    void scheduleProcessMathElements(articleTitleEl, {
+    // Captured now so a late click cannot re-render another article.
+    const root = this.renderRoot;
+    renderReaderArticle(container, item, {
       app: this.app,
       component: this.component,
+      settings: this.settings,
+      displayTitle:
+        this.currentReaderTitle || this.currentDisplayTitle || item.title,
+      fullContent,
+      isFullArticle: this.currentContentIsFullArticle,
+      navigation: this.getNavigation?.(item) ?? null,
+      version,
+      onRetryFetch: () => this.retryFetch(root, item),
+      // Without this, the page is fetched on its own when the article opens.
+      onFetchImported: this.shouldSkipFeedFirstFetch(
+        item,
+        this.prefersFeedContent(item),
+      )
+        ? () => void this.fetchImported(root, item)
+        : undefined,
     });
-
-    const metaContainer = headerContainer.createDiv({
-      cls: "rss-reader-meta",
-    });
-    metaContainer.createDiv({
-      cls: "rss-reader-feed-title",
-      text: item.feedTitle,
-    });
-    const useFirstSeenDateFallback = this.settings.useFirstSeenDateFallback;
-    const displayDate = resolveDisplayDate(item, useFirstSeenDateFallback);
-    const isFirstSeenFallback =
-      getPubDateMs(item.pubDate) <= 0 && !!displayDate;
-    metaContainer.createDiv({
-      cls: "rss-reader-pub-date",
-      text: displayDate
-        ? isFirstSeenFallback
-          ? `First seen: ${displayDate.toLocaleString()}`
-          : displayDate.toLocaleString()
-        : "Unknown date",
-    });
-
-    renderReaderTagChips(headerContainer, item.tags, this.settings);
-    const heroSlot = container.createDiv({
-      cls: "rss-reader-hero-slot",
-    });
-
-    const { html: descriptionHtml, label: descriptionLabel } =
-      selectCalloutDescription(item);
-    const hasMeaningfulDescription =
-      hasMeaningfulFeedDescription(descriptionHtml);
-    const mainHtml = (fullContent || item.content || "").trim();
-    const fallbackHeroUrl =
-      version === "full"
-        ? resolveFetchedHeroUrl(item, this.settings.feeds)
-        : resolveFeedHeroUrl(item, this.settings.feeds);
-
-    const hasDistinctMainContent =
-      mainHtml !== "" &&
-      (!hasMeaningfulDescription ||
-        !isDuplicateIntro(descriptionHtml, mainHtml));
-
-    if (hasDistinctMainContent && hasMeaningfulDescription) {
-      const descriptionCallout = container.createEl("details", {
-        cls: "rss-reader-description-callout",
-      });
-      descriptionCallout.open = true;
-      descriptionCallout.createEl("summary", { text: descriptionLabel });
-      const descriptionBody = descriptionCallout.createDiv({
-        cls: "rss-reader-description rss-reader-description-body",
-      });
-      this.populateArticleHtml(
-        descriptionBody,
-        descriptionHtml,
-        item.link,
-        fallbackHeroUrl,
-        displayTitle,
-        heroSlot,
-        false,
-        undefined,
-      );
-    }
-
-    const contentToRender = hasDistinctMainContent
-      ? mainHtml
-      : mainHtml || descriptionHtml;
-
-    if (contentToRender) {
-      const contentContainer = container.createDiv({
-        cls: "rss-reader-article-content",
-      });
-      const shouldStripHeadline =
-        this.currentContentIsFullArticle && contentToRender === mainHtml;
-      this.populateArticleHtml(
-        contentContainer,
-        contentToRender,
-        item.link,
-        fallbackHeroUrl,
-        displayTitle,
-        heroSlot,
-        shouldStripHeadline,
-        descriptionToStripFromBody(hasDistinctMainContent, descriptionHtml),
-      );
-    }
-
-    renderSourceFooter(container, item);
-    this.renderArticleBanners(container, item);
   }
 
-  private renderArticleBanners(container: HTMLElement, item: FeedItem): void {
-    if (item.restrictedReason) {
-      renderRestrictedBanner(container, item);
-    } else if (shouldRenderVideoSourceBanner(item)) {
-      renderVideoSourceBanner(container, item);
-    }
-    // Independent of the banners above: the fetch is skipped while a failure
-    // is remembered, so Try again must stay reachable (#1110).
-    if (hasActiveFetchFailure(item)) {
-      this.renderFetchFailureBanner(container, item);
-    }
+  /** Ends a podcast or video page; an article's page has its own footer. */
+  private renderFooter(container: HTMLElement, item: FeedItem): void {
+    renderSourceFooter(container, item);
+    renderArticleNavigation(container, this.getNavigation?.(item) ?? null);
   }
 
   /** Records or clears the item's remembered fetch failure (#1110). */
@@ -559,64 +458,46 @@ export class ArticleRenderer {
   ): void {
     // Captured now so a click on a stale banner cannot re-render another view.
     const root = this.renderRoot;
-    renderFetchFailureBanner(container, item, () => {
-      if (!root?.isConnected || this.currentItem !== item) return;
-      clearFetchFailure(item, (patch) =>
-        this.onArticleUpdate(item, patch, false),
-      );
-      void this.render(root, item, this.relatedItems);
-    });
+    renderFetchFailureBanner(container, item, () =>
+      this.retryFetch(root, item),
+    );
   }
 
-  private populateArticleHtml(
-    container: HTMLElement,
-    rawHtml: string,
-    baseUrl: string,
-    fallbackHeroUrl?: string,
-    title?: string,
-    heroSlot?: HTMLElement,
-    stripTopHeadline = false,
-    feedDescriptionHtml?: string,
-  ): void {
-    if (!rawHtml) return;
+  private retryFetch(root: HTMLElement | null, item: FeedItem): void {
+    if (!root?.isConnected || this.currentItem !== item) return;
+    clearFetchFailure(item, (patch) =>
+      this.onArticleUpdate(item, patch, false),
+    );
+    void this.render(root, item, this.relatedItems);
+  }
 
-    const html = prepareArticleHtml(rawHtml, {
-      baseUrl,
-      fallbackHeroUrl,
-      title,
-      heroSlot,
-      stripTopHeadline,
-      feedDescriptionHtml,
+  /** Runs the starred-import banner's "Fetch now" and shows the result. */
+  private async fetchImported(
+    root: HTMLElement | null,
+    item: FeedItem,
+  ): Promise<void> {
+    const identity = this.displayIdentity;
+    const result = await fetchStarredImport(item, {
+      settings: this.settings,
+      isCurrent: () => identity === this.displayIdentity,
+      persist: (updates) => this.onArticleUpdate(item, updates, false),
     });
+    if (!result || !root?.isConnected) return;
 
-    if (
-      this.settings.highlights?.enabled &&
-      this.settings.highlights.highlightInContent
-    ) {
-      const highlightService = new HighlightService(this.settings.highlights);
-      sanitizeAndAppendHtml(container, html, { mode: "rich" });
-      highlightService.highlightElement(container);
-    } else {
-      sanitizeAndAppendHtml(container, html, { mode: "rich" });
+    this.currentContentIsFullArticle = Boolean(result.content);
+    this.currentFullContent =
+      result.content || item.content || item.description || "";
+    if (result.content) {
+      this.currentDisplayTitle =
+        extractDisplayTitleFromHtml(result.content) || undefined;
     }
-
-    if (!stripTopHeadline) {
-      enhanceYouTubeEmbeds(container, { title });
-    }
-
-    container.querySelectorAll("img").forEach((img) => {
-      img.addClass("rss-reader-responsive-img");
-      // Before the error listener below, so a failed image is revealed before
-      // Substack recovery clones it.
-      applyReaderImageLoading(img);
-      img.addEventListener("error", () => {
-        recoverFailedSubstackImageElement(img);
-      });
-    });
-    void scheduleProcessMathElements(container, {
-      app: this.app,
-      component: this.component,
-    });
+    root.empty();
+    this.renderArticle(
+      root,
+      item,
+      this.currentFullContent,
+      result.content ? "full" : "rss",
+    );
   }
 
   public setVideoFocusMode(
@@ -629,10 +510,11 @@ export class ArticleRenderer {
     this.videoPlayer?.setFocusMode(hide, focusFallback);
     if (isVideo && this.videoHostContainer) {
       if (hide) {
+        clearArticleNavigation(this.videoHostContainer, focusFallback);
         clearSourceFooter(this.videoHostContainer, focusFallback);
       } else {
         if (this.currentItem) {
-          renderSourceFooter(this.videoHostContainer, this.currentItem);
+          this.renderFooter(this.videoHostContainer, this.currentItem);
         }
       }
     }
